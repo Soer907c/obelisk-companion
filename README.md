@@ -1,6 +1,6 @@
 # Obelisk Companion
 
-A Windows companion for Idle Obelisk Miner in Google Play Games. [Download Obelisk Companion for Windows](https://github.com/Soer907c/obelisk-companion/archive/refs/heads/main.zip).
+A Windows companion for Idle Obelisk Miner in Google Play Games. [Download Obelisk Companion for Windows](https://github.com/Soer907c/obelisk-companion/releases/latest/download/Obelisk-Companion-Windows.zip).
 
 - **Obelisk fights** — Repeat fights, track damage, and stop after a time limit, a fight limit, or when the obelisk falls.
 - **Relic rerolls** — Check your current result, calculate your odds, and reroll for your divine targets. Set a gem budget or enter **0** for unlimited rerolls.
