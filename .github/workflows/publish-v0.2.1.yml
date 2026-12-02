@@ -1,0 +1,25 @@
+name: Publish Windows player ZIP
+on:
+  push:
+    branches: [development]
+    paths: ['.github/workflows/publish-v0.2.1.yml']
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.event.head_commit.message == 'Publish the tested v0.2.1 Windows ZIP'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Package the verified player commit and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="Soer907c/obelisk-companion"
+          commit="f65dbba0bb59826f0a74ecc1faa3d03d814652b3"
+          test "$(gh api "repos/$repo/branches/main" --jq .commit.sha)" = "$commit"
+          git init -q .
+          git fetch -q --depth=1 "https://github.com/$repo.git" "$commit"
+          git archive --format=zip --prefix=Obelisk-Companion/ -o Obelisk-Companion-Windows.zip "$commit"
+          unzip -tq Obelisk-Companion-Windows.zip
+          gh release create v0.2.1 Obelisk-Companion-Windows.zip --repo "$repo" --target "$commit" --title "Obelisk Companion v0.2.1" --notes "Download **Obelisk-Companion-Windows.zip**, extract it, and follow the README. This version improves fight recovery and relic rerolls and includes the reference images needed for local recognition."
