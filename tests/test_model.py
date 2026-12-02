@@ -22,9 +22,27 @@ class Numbers(unittest.TestCase):
 class Tracking(unittest.TestCase):
     def test_stale_dps_does_not_count_as_progress(self):
         tracker = FightTracker(0)
-        tracker.update(Observation(total=Decimal(10), dps=Decimal(5), seconds=10), 1)
-        tracker.update(Observation(total=Decimal(10), dps=Decimal(5), seconds=9), 4)
-        self.assertEqual(tracker.last_progress, 1)
+        for now, total in enumerate((5, 10, 10, 10, 10), 1):
+            tracker.update(Observation(total=Decimal(total), dps=Decimal(5), seconds=15-now), now)
+        self.assertEqual(tracker.last_progress, 3)
+
+    def test_isolated_outliers_do_not_poison_a_rising_fight_across_suffixes(self):
+        samples = ('269qadc', '593qadc', '919qadc', '1.23qidc', '123qidc',
+                   '1.55qidc', '1qadc', '1.85qidc', '2.15qidc', '2.32qidc')
+        tracker = FightTracker(0)
+        for now, text in enumerate(samples, 1):
+            tracker.update(Observation(total=number(text)), now)
+            self.assertLessEqual(tracker.peak or 0, number('2.32qidc'))
+        self.assertEqual(tracker.peak, number('2.15qidc'))
+        self.assertEqual(tracker.last_progress, 10)
+
+    def test_alternating_totals_and_missing_readings_do_not_count_as_progress(self):
+        tracker = FightTracker(0)
+        for now, total in enumerate((10, 1000, 11, 1000, 12, 1000, None, None), 1):
+            tracker.update(Observation(total=total, dps=Decimal(5), seconds=15-now), now)
+        self.assertIsNone(tracker.peak)
+        self.assertEqual(tracker.last_progress, 0)
+        self.assertEqual(tracker.last_read, 6)
 
     def test_end_requires_consecutive_zero_readings(self):
         tracker = FightTracker(0)

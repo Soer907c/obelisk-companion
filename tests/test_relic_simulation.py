@@ -1,32 +1,18 @@
-from contextlib import closing
-from pathlib import Path
-import sqlite3
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
 import unittest
 
 import bootstrap
-from relics.payments import PaymentStore
 from relics.simulation import Action, Observation, Phase, RerollSimulation, Screen
 from relics.vision import RelicReading
 
 
 MISS = RelicReading(True, (6, 3, 6, 4, None))
 MATCH = RelicReading(True, (6, 4, 6, 4, None))
-EMPTY = (0, 0, 0)
-CHESTS = (511_221, 74, 3)
 TARGET = (0, 4, 0, 4, 0)
 
 
 class RerollSimulationTests(unittest.TestCase):
-    def setUp(self):
-        directory = self.enterContext(TemporaryDirectory())
-        self.payment_path = Path(directory) / 'payments.sqlite3'
-
-    def start(self, budget=450, minimums=TARGET, **timeouts):
-        self.sim = RerollSimulation(minimums, budget, now=0,
-                                    payments=PaymentStore(self.payment_path), **timeouts)
+    def start(self, max_rolls=2, minimums=TARGET, **timeouts):
+        self.sim = RerollSimulation(minimums, max_rolls, now=0, **timeouts)
         self.frame_id = 0
         self.actions = []
 
@@ -38,70 +24,76 @@ class RerollSimulationTests(unittest.TestCase):
         )
         if action:
             self.actions.append(action)
-        if self.sim.budget:
-            self.assertLessEqual(self.sim.spent + self.sim.reserved, self.sim.budget)
+        if action is Action.CONFIRM_PURCHASE:
+            self.sim.dispatch_payment(lambda: None)
+        if self.sim.max_rolls is not None:
+            self.assertLessEqual(self.sim.started_rolls, self.sim.max_rolls)
         return action
 
-    def menu(self, gems=1000, **fields):
-        return self.see(Screen.MENU, gems=gems, **{'unopened': EMPTY, 'refundable': CHESTS,
-                                                  'price': 200, **fields})
+    def menu(self, **fields):
+        return self.see(Screen.MENU, **{'price': 200, **fields})
 
-    def orange(self, gems=1000, **fields):
-        return self.see(Screen.CONFIRM, gems=gems, **{
-            'unopened': EMPTY, 'refundable': CHESTS, 'price': 200, **fields,
-        })
+    def orange(self, **fields):
+        return self.see(Screen.CONFIRM, **{'price': 200, **fields})
 
-    def refund(self, gems=800, **fields):
-        return self.see(Screen.MENU, gems=gems, **{'unopened': CHESTS,
-                                                  'refundable': EMPTY,
-                                                  'open_all_available': True, **fields})
+    def refund(self, **fields):
+        return self.see(Screen.MENU, **{'chests_returned': True, 'open_all_available': True, **fields})
 
-    def roll(self, before=1000, result=MISS):
-        self.assertEqual(self.menu(before), Action.ARM_PURCHASE)
-        self.assertEqual(self.orange(before), Action.CONFIRM_PURCHASE)
-        self.assertEqual(self.refund(before - 200), Action.OPEN_ALL)
+    def roll(self, result=MISS):
+        self.assertEqual(self.menu(), Action.ARM_PURCHASE)
+        self.assertEqual(self.orange(), Action.CONFIRM_PURCHASE)
+        self.assertEqual(self.refund(), Action.OPEN_ALL)
         self.assertIsNone(self.see(Screen.PROCESSING))
         return self.see(Screen.LOOT, reading=result)
 
     def test_already_met_and_unlimited_budget_never_click(self):
-        for budget, reason in ((400, 'All minimums met'), (0, 'All minimums met')):
+        for budget, reason in ((2, 'All minimums met'), (None, 'All minimums met')):
             with self.subTest(budget=budget):
                 self.start(budget)
                 self.assertIsNone(self.see(Screen.OVERVIEW, reading=MATCH))
                 self.assertIn(reason, self.sim.stop_reason)
                 self.assertEqual(self.actions, [])
-                self.assertEqual((self.sim.spent, self.sim.reserved), (0, 0))
+                self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (0, 0))
 
-    def test_budget_limits_199_200_and_450(self):
-        for budget, attempts in ((199, 0), (200, 1), (450, 2)):
+    def test_roll_limits(self):
+        for budget, attempts in ((0, 0), (1, 1), (2, 2), (5, 5)):
             with self.subTest(budget=budget):
                 self.start(budget)
                 self.see(Screen.OVERVIEW, reading=MISS)
-                for index in range(attempts):
-                    self.roll(1000 - 200 * index)
+                for _ in range(attempts):
+                    self.roll()
                 self.assertEqual(self.actions.count(Action.CONFIRM_PURCHASE), attempts)
                 self.assertEqual(self.actions.count(Action.OPEN_ALL), attempts)
-                self.assertEqual(self.sim.spent, attempts * 200)
-                self.assertIn('Remaining budget', self.sim.stop_reason)
+                self.assertEqual(self.sim.started_rolls, attempts)
+                self.assertIn('Session roll limit', self.sim.stop_reason)
 
     def test_delays_allow_no_duplicate_confirmation_or_opening(self):
         self.start()
         self.see(Screen.OVERVIEW, reading=MISS)
         self.assertEqual(self.menu(), Action.ARM_PURCHASE)
-        self.assertEqual(self.sim.reserved, 200)
-        self.assertIsNone(self.menu())
-        self.assertEqual(self.orange(), Action.CONFIRM_PURCHASE)
-        self.assertIsNone(self.orange())
-        self.assertIsNone(self.menu())
-        self.assertIsNone(self.refund(None))
-        self.assertEqual((self.sim.spent, self.sim.reserved), (0, 200))
-        self.assertIsNone(self.refund(unopened=(511_220, 74, 3)))
-        self.assertEqual((self.sim.spent, self.sim.reserved), (0, 200))
-        self.assertEqual(self.refund(), Action.OPEN_ALL)
-        self.assertIsNone(self.refund())
-        self.assertEqual((self.sim.spent, self.sim.reserved), (200, 0))
+        self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (0, 0))
+        self.assertIsNone(self.menu(now=2))
+        self.assertEqual(self.orange(now=3), Action.CONFIRM_PURCHASE)
+        self.assertIsNone(self.orange(now=4))
+        self.assertIsNone(self.menu(now=5))
+        self.assertIsNone(self.refund(now=6, open_all_available=False))
+        self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (1, 0))
+        self.assertIsNone(self.refund(now=7, chests_returned=False))
+        self.assertEqual(self.refund(now=9), Action.OPEN_ALL)
+        self.assertIsNone(self.refund(now=10))
+        self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (1, 0))
         self.assertEqual(self.actions, [Action.DISMISS_RESULT, Action.ARM_PURCHASE,
                                         Action.CONFIRM_PURCHASE, Action.OPEN_ALL])
+
+    def test_closed_landing_toggles_once_and_waits_for_the_open_panel(self):
+        self.start()
+        self.assertEqual(self.see(Screen.LOOT, reading=MISS), Action.DISMISS_RESULT)
+        self.assertIsNone(self.see(Screen.LOOT, reading=MISS))
+        self.assertIsNone(self.see(Screen.UNKNOWN))
+        self.assertEqual(self.menu(price=None, purchase_controls_hidden=True), Action.SHOW_PURCHASE)
+        self.assertIsNone(self.menu(price=None, purchase_controls_hidden=True))
+        self.assertIsNone(self.see(Screen.UNKNOWN))
+        self.assertEqual(self.menu(), Action.ARM_PURCHASE)
 
     def test_identical_divines_are_new_only_after_processing_and_fresh_loot(self):
         self.start()
@@ -115,20 +107,19 @@ class RerollSimulationTests(unittest.TestCase):
         self.assertEqual(self.sim.completed_rolls, 0)
         self.assertEqual(self.see(Screen.LOOT, reading=MISS), Action.DISMISS_RESULT)
         self.assertEqual(self.sim.completed_rolls, 1)
-        self.assertIsNone(self.roll(800, MATCH))
+        self.assertIsNone(self.roll(MATCH))
         self.assertEqual(self.sim.completed_rolls, 2)
         self.assertIn('All minimums met', self.sim.stop_reason)
 
-    def test_loot_without_processing_stops_and_cannot_reuse_result(self):
-        self.start()
-        self.see(Screen.LOOT, reading=MISS)
+    def test_fresh_loot_can_arrive_between_processing_polls(self):
+        self.start(max_rolls=1)
+        self.see(Screen.OVERVIEW, reading=MISS)
         self.menu()
         self.orange()
         self.refund()
         self.assertIsNone(self.see(Screen.LOOT, reading=MISS))
-        self.assertIn('Unexpected loot', self.sim.stop_reason)
-        self.assertEqual(self.sim.completed_rolls, 0)
-        self.assertIsNone(self.sim.latest_result)
+        self.assertEqual(self.sim.completed_rolls, 1)
+        self.assertIn('roll limit', self.sim.stop_reason)
 
     def test_missing_portal_stops_only_when_required(self):
         self.start(minimums=(0, 4, 0, 0, 1))
@@ -139,28 +130,19 @@ class RerollSimulationTests(unittest.TestCase):
         self.see(Screen.OVERVIEW, reading=RelicReading(True, (6, 3, 6, 4, 1)))
         self.assertIsNone(self.roll())
         self.assertIn('Rainbow Portal Chance', self.sim.stop_reason)
-        self.assertEqual(self.sim.spent, 200)
+        self.assertEqual(self.sim.started_rolls, 1)
 
-    def test_unreadable_or_insufficient_balance_never_arms(self):
-        for gems in (None, 199):
-            with self.subTest(gems=gems):
-                self.start()
-                self.see(Screen.OVERVIEW, reading=MISS)
-                self.assertIsNone(self.menu(gems))
-                self.assertEqual(self.actions, [Action.DISMISS_RESULT])
-                self.assertEqual(self.sim.reserved, 0)
-
-    def test_ambiguous_payment_keeps_reservation_and_never_retries(self):
-        for gems, time, reason in ((900, 1, 'ambiguous'), (None, 8, 'Timed out')):
+    def test_ambiguous_outcome_never_retries(self):
+        for screen, time, reason in ((Screen.OVERVIEW, 1, 'Unexpected'),
+                                     (Screen.CONFIRM, 8, 'may have been declined')):
             with self.subTest(reason=reason):
-                self.payment_path = self.payment_path.with_name(f'payment-{time}.sqlite3')
                 self.start()
                 self.see(Screen.OVERVIEW, reading=MISS)
                 self.menu()
                 self.orange()
-                self.assertIsNone(self.see(Screen.MENU, now=time, gems=gems))
+                self.assertIsNone(self.see(screen, now=time))
                 self.assertIn(reason, self.sim.stop_reason)
-                self.assertEqual((self.sim.spent, self.sim.reserved), (0, 200))
+                self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (1, 0))
                 self.assertIsNone(self.refund())
                 self.assertEqual(self.actions.count(Action.CONFIRM_PURCHASE), 1)
 
@@ -169,7 +151,7 @@ class RerollSimulationTests(unittest.TestCase):
             (Screen.MENU, {'f8': True}, 'F8'),
             (Screen.MENU, {'focused': False}, 'focus'),
             (Screen.MENU, {'now': 2}, 'Timed out'),
-            (Screen.UNKNOWN, {}, 'Unexpected'),
+            (Screen.PROCESSING, {}, 'Unexpected'),
         ]
         for armed in (False, True):
             for screen, fields, reason in failures:
@@ -184,15 +166,15 @@ class RerollSimulationTests(unittest.TestCase):
                     self.assertIsNone(self.orange())
                     self.assertNotIn(Action.CONFIRM_PURCHASE, self.actions)
 
-    def test_f8_while_payment_is_pending_preserves_reservation(self):
+    def test_f8_after_confirmation_preserves_session_counters(self):
         self.start()
         self.see(Screen.OVERVIEW, reading=MISS)
         self.menu()
         self.orange()
-        self.assertIsNone(self.see(Screen.MENU, f8=True, gems=800, unopened=CHESTS,
+        self.assertIsNone(self.see(Screen.MENU, f8=True, chests_returned=True,
                                    open_all_available=True))
         self.assertIn('F8', self.sim.stop_reason)
-        self.assertEqual((self.sim.spent, self.sim.reserved), (0, 200))
+        self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (1, 0))
         self.assertIsNone(self.refund())
 
     def test_opening_deadline_stops_on_unfinished_or_late_result(self):
@@ -205,57 +187,4 @@ class RerollSimulationTests(unittest.TestCase):
         self.assertIsNone(self.see(Screen.LOOT, now=2, reading=MATCH))
         self.assertIn('Timed out', self.sim.stop_reason)
         self.assertEqual(self.sim.completed_rolls, 0)
-        self.assertEqual((self.sim.spent, self.sim.reserved), (200, 0))
-
-    def test_restart_blocks_second_click_and_reconciles_once(self):
-        self.start(budget=200)
-        self.see(Screen.LOOT, reading=MISS)
-        self.menu()
-        self.orange()
-        self.see(Screen.MENU, f8=True)
-        first_clicks = self.actions.count(Action.CONFIRM_PURCHASE)
-        self.assertEqual(first_clicks, 1)
-        reopened = subprocess.run(
-            [sys.executable, '-c',
-             'import bootstrap, sys; from pathlib import Path; '
-             'from relics.payments import PaymentStore; '
-             'print(PaymentStore(Path(sys.argv[1])).pending().balance_after)',
-             str(self.payment_path)],
-            check=True, capture_output=True, text=True,
-        )
-        self.assertEqual(reopened.stdout.strip(), '800')
-
-        self.start(budget=200)
-        self.see(Screen.LOOT, reading=MISS)
-        self.menu()
-        self.orange()
-        self.assertEqual(self.sim.phase, Phase.RECOVERY)
-        self.assertIn('800 gems', PaymentStore(self.payment_path).pending().blocked_message())
-        self.assertEqual(first_clicks + self.actions.count(Action.CONFIRM_PURCHASE), 1)
-        self.assertIsNone(self.refund(refundable=CHESTS))
-        self.assertEqual(self.sim.phase, Phase.RECOVERY)
-        self.assertIsNone(self.refund())
-        self.assertIn('payment confirmed', self.sim.stop_reason)
-        self.assertIsNone(self.refund())
-        self.assertEqual(self.actions, [])
-        self.assertIsNone(PaymentStore(self.payment_path).pending())
-        with closing(sqlite3.connect(self.payment_path)) as db:
-            self.assertEqual(db.execute('SELECT pending FROM payments').fetchall(), [(None,)])
-
-    def test_write_failure_blocks_payment_click(self):
-        self.start()
-        self.see(Screen.OVERVIEW, reading=MISS)
-        self.menu()
-        self.payment_path.mkdir()  # The database path cannot be opened for writing.
-        self.assertIsNone(self.orange())
-        self.assertIn('payment record could not be accessed', self.sim.stop_reason)
-        self.assertEqual(self.actions.count(Action.CONFIRM_PURCHASE), 0)
-
-    def test_transferred_chests_with_same_total_block_payment_click(self):
-        self.start()
-        self.see(Screen.OVERVIEW, reading=MISS)
-        self.menu()
-        self.assertIsNone(self.orange(unopened=CHESTS, refundable=EMPTY))
-        self.assertIn('Chest inventory changed', self.sim.stop_reason)
-        self.assertEqual(self.actions.count(Action.CONFIRM_PURCHASE), 0)
-        self.assertIsNone(PaymentStore(self.payment_path).pending())
+        self.assertEqual((self.sim.started_rolls, self.sim.completed_rolls), (1, 0))

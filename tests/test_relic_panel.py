@@ -1,4 +1,7 @@
 import time
+import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import tkinter as tk
@@ -7,8 +10,14 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 import bootstrap
+from PIL import Image, ImageDraw, ImageFont
 from features import FEATURES
+from obelisk.vision import normalize
 from relics.calculator import estimate_rerolls
+from relics.live_trial import run_auto_reroll
+from relics.replay import FakeClicks
+from relics.replay_vision import PRICE, ReplayVision
+from relics.simulation import Action, Phase, Screen
 from relics.vision import RelicReading
 from ui import relic_panel
 from ui.shell import Companion
@@ -47,6 +56,7 @@ class StartRoutingTests(unittest.TestCase):
 class RelicPanelTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
+        self.directory = Path(directory)
         self.enterContext(patch('core.storage.RUNTIME', Path(directory)))
         try:
             self.app = Companion()
@@ -61,10 +71,101 @@ class RelicPanelTests(unittest.TestCase):
         self.panel = self.app.panels['relics']
 
     def close_app(self):
-        # CustomTkinter has timers on the root and on child widgets.
         for token in self.app.tk.call('after', 'info'):
             self.app.tk.call('after', 'cancel', token)
         self.app.close()
+
+    def test_recorded_450_session_after_open_and_closed_landings(self):
+        source = os.environ.get('OBELISK_RELIC_CAPTURES')
+        if not source:
+            self.skipTest('Set OBELISK_RELIC_CAPTURES to the directory containing the local relic captures.')
+        source = Path(source)
+
+        def capture(name, index):
+            with Image.open(source / f'relic-trial-{name}-{index}.png') as image:
+                # Mask the gem HUD. Keep the original result, confirmation and refund regions.
+                copy = image.convert('RGB')
+            _, (left, top, right, bottom) = normalize(copy)
+            ImageDraw.Draw(copy).rectangle((left, top, left + (right-left)*.44, top + (bottom-top)*.09),
+                                           fill=(107, 81, 82))
+            return copy
+
+        def landing(orange, *, closed=False, ambiguous=False):
+            rgb, (left, top, right, bottom) = normalize(orange)
+            panel = rgb[207:255, 970:1047]
+            red, green, blue = panel.transpose(2, 0, 1)
+            panel[(red > 150) & (green > 65) & (green < 175) & (blue < 90)] = (145, 25, 39)
+            edited = Image.fromarray(rgb)
+            draw = ImageDraw.Draw(edited)
+            if closed:
+                draw.rectangle((665, 190, 1150, 299), fill=(34, 33, 38))
+                draw.text((852, 241), 'Common', font=ImageFont.truetype('arial.ttf', 13), fill='white')
+            elif ambiguous:
+                draw.rectangle(PRICE, fill=(145, 25, 39))
+            output = orange.copy()
+            output.paste(edited.resize((right-left, bottom-top)), (left, top))
+            return output
+
+        legacy = self.directory / 'relic-payments.sqlite3'
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.execute('CREATE TABLE payments (id INTEGER, pending INTEGER)')
+            db.execute('INSERT INTO payments VALUES (9, 1)')
+        old_bytes = legacy.read_bytes()
+        orange = [capture('confirm_purchase', i) for i in (1, 2)]
+        refund = [capture('open_all', i) for i in (1, 2)]
+        loot = [capture('loot', i) for i in (1, 2)]
+        vision = ReplayVision()
+        with Image.open(source / 'relic-trial-loot-1.png') as original_loot:
+            self.assertIs(vision.read_phase(original_loot, Phase.MENU)['screen'], Screen.LOOT)
+        self.assertIs(vision.read_phase(landing(orange[0], ambiguous=True), Phase.MENU)['screen'], Screen.UNKNOWN)
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                frames = [(loot[0], Action.DISMISS_RESULT)]
+                for i in range(2):
+                    frames.extend([(loot[0], None), (landing(orange[i], ambiguous=True), None)])
+                    if closed and i == 1:
+                        shut = landing(orange[i], closed=True)
+                        frames.extend([(shut, Action.SHOW_PURCHASE), (shut, None)])
+                    frames.extend([(landing(orange[i]), Action.ARM_PURCHASE),
+                                   (orange[i], Action.CONFIRM_PURCHASE), (refund[i], Action.OPEN_ALL),
+                                   (loot[i], Action.DISMISS_RESULT if i == 0 else None)])
+                desktop, receiver = Mock(), FakeClicks()
+                desktop.capture.side_effect = [image for image, _ in frames]
+                observed = []
+                statuses = []
+
+                def start_runner(*args, **kwargs):
+                    self.assertEqual(args[1], 2)
+
+                    def report(progress):
+                        statuses.append(progress)
+                        args[3](progress)
+
+                    run_auto_reroll(*args[:3], report, **kwargs, clicks=receiver,
+                                    recognize=vision, pause=0)
+
+                def click(action, *, dispatch=None):
+                    observed.append((desktop.capture.call_count, action))
+                    return FakeClicks.record(receiver, action, dispatch=dispatch)
+
+                self.panel.fields[relic_panel.TARGET_NAMES[1]][0].set('38')
+                self.panel.fields[relic_panel.BUDGET_LABEL][0].set('450')
+                with patch('ui.relic_panel.Desktop', return_value=desktop), \
+                     patch.object(self.app, 'handoff_game'), \
+                     patch('ui.relic_panel.run_auto_reroll', side_effect=start_runner), \
+                     patch('ui.relic_panel.Thread') as thread, \
+                     patch.object(self.panel, 'after'), patch.object(receiver, 'record', side_effect=click):
+                    thread.side_effect = lambda *, target, args, kwargs, daemon: Mock(
+                        start=lambda: target(*args, **kwargs))
+                    self.panel.trial_button.invoke()
+                    self.panel.poll_trial()
+                self.assertEqual(observed, [(index, action) for index, (_, action) in
+                                            enumerate(frames, 1) if action is not None])
+                terminal = statuses[-2]
+                self.assertEqual((terminal.started, terminal.completed, terminal.max_rolls), (2, 2, 2))
+                self.assertEqual(terminal.message, 'Session roll limit reached.')
+                self.assertEqual(desktop.capture.call_count, len(frames))
+                self.assertEqual(legacy.read_bytes(), old_bytes)
 
     def test_button_and_f8_use_identical_settings_and_handoff(self):
         self.panel.fields[relic_panel.TARGET_NAMES[1]][0].set('10')
@@ -79,10 +180,20 @@ class RelicPanelTests(unittest.TestCase):
             self.panel.trial_button.configure(state='normal')
             self.app.handle_f8(True)
             second = worker.call_args.kwargs
-        self.assertEqual(first['args'][:2], ((0, 10, 0, 0, 0), 200))
+        self.assertEqual(first['args'][:2], ((0, 10, 0, 0, 0), 1))
         self.assertEqual(first['args'][:2], second['args'][:2])
         self.assertTrue(all(call.args[0] is request['kwargs']['desktop']
                             for call, request in zip(handoff.call_args_list, (first, second), strict=True)))
+
+    def test_start_distinguishes_zero_rolls_from_unlimited(self):
+        self.set_field(relic_panel.TARGET_NAMES[1], '10')
+        with patch.object(self.app, 'handoff_game'), patch.object(self.panel, 'after'), \
+             patch('ui.relic_panel.Thread') as worker:
+            for budget, limit in (('199', 0), ('1000', 5), ('0', None)):
+                self.set_field(relic_panel.BUDGET_LABEL, budget)
+                self.panel.start()
+                self.assertEqual(worker.call_args.kwargs['args'][1], limit)
+                self.panel.running = False
 
     def set_field(self, name, value):
         self.panel.fields[name][0].set(value)

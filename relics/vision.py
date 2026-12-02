@@ -103,13 +103,15 @@ def read_overview(lines: list[TextLine], read_count=None) -> RelicReading:
     return RelicReading(True, tuple(counts))
 
 
-def read_loot_popup(image, ocr) -> RelicReading:
+def read_loot_popup(image, ocr, *, rgb=None, frame=None, read_counts=True) -> RelicReading:
     """Recognize the finished Open All popup in the normalized game viewport."""
-    try:
-        rgb, _ = normalize(image)
-    except ValueError:
-        return RelicReading(False)
-    frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if rgb is None:
+        try:
+            rgb, _ = normalize(image)
+        except ValueError:
+            return RelicReading(False)
+    if frame is None:
+        frame = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
     def text_at(x1, y1, x2, y2):
         crop = cv2.resize(frame[y1:y2, x1:x2], None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
@@ -119,6 +121,8 @@ def read_loot_popup(image, ocr) -> RelicReading:
 
     if text_at(717, 201, 778, 220) != 'loot' or text_at(717, 218, 778, 236).rstrip(':') != 'from':
         return RelicReading(False)
+    if not read_counts:
+        return RelicReading(True)
 
     # Yellow text identifies divine rows near the end of the loot list.
     red, green, blue = rgb[235:700, 734:1044].transpose(2, 0, 1).astype(np.int16)
@@ -190,15 +194,16 @@ def read_loot_rows(rows: list[str]) -> RelicReading:
     return RelicReading(True, tuple(counts))
 
 
-def read_summary_viewport(image, ocr) -> RelicReading:
+def read_summary_viewport(image, ocr, *, rgb=None, bgr=None, read_counts=True) -> RelicReading:
     """Read the small Summary text with separate, enlarged row crops."""
-    try:
-        rgb, _ = normalize(image)
-    except ValueError:
-        return RelicReading(False)
-    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if rgb is None:
+        try:
+            rgb, _ = normalize(image)
+        except ValueError:
+            return RelicReading(False)
+    if bgr is None:
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     boxes = [(802, 685, 938, 712), (959, 601, 1075, 620), (963, 625, 1072, 642)]
-    boxes.extend((690, 601 + row * 17, 963, 621 + row * 17) for row in range(5))
     crops = [cv2.resize(bgr[y1:y2, x1:x2], None, fx=3, fy=3,
                         interpolation=cv2.INTER_NEAREST) for x1, y1, x2, y2 in boxes]
     results, _ = ocr.text_recognizer(crops)
@@ -206,11 +211,17 @@ def read_summary_viewport(image, ocr) -> RelicReading:
     # only alongside the separate footer and exact rate value.
     text = [value.strip().lower() if float(confidence) >= (0.63 if index == 2 else 0.68) else ''
             for index, (value, confidence) in enumerate(results)]
-    footer, rate, average, *rows = text
+    footer, rate, average = text
     if (not re.fullmatch(r'tap to cl[oa]se', footer)
             or not re.fullmatch(r'(?:chance|chante)\s*:\s*1\s*/\s*25\s*k', rate)
             or not re.fullmatch(r'your avera[gs]e:?', average)):
         return RelicReading(False)
+    if not read_counts:
+        return RelicReading(True)
+    crops = [cv2.resize(bgr[601 + row * 17:621 + row * 17, 690:963], None,
+                        fx=3, fy=3, interpolation=cv2.INTER_NEAREST) for row in range(5)]
+    results, _ = ocr.text_recognizer(crops)
+    rows = [value.strip().lower() if float(confidence) >= .68 else '' for value, confidence in results]
     for index, row in enumerate(rows):
         if POPUP_COUNT.match(row):
             continue

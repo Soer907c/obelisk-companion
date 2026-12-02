@@ -32,8 +32,11 @@ class FakeClicks:
     def __init__(self):
         self.actions = []
 
-    def record(self, action: Action):
-        self.actions.append(action)
+    def record(self, action: Action, *, dispatch=None):
+        if dispatch is None:
+            self.actions.append(action)
+        else:
+            dispatch(lambda: self.actions.append(action))
 
 
 class RerollReplay:
@@ -48,7 +51,7 @@ class RerollReplay:
         self.clicks = clicks
         self.session = object()
         self.last_capture = 0
-        self.open_all_capture = 0
+        self.last_dispatch_capture = 0
         self.pending_action = None
 
     def capture(self, grab) -> CapturedFrame:
@@ -58,13 +61,16 @@ class RerollReplay:
 
     def read(self, frame: CapturedFrame) -> RecognizedFrame:
         # One recognition call derives both the screen and its reading from these pixels.
-        return RecognizedFrame(frame, Observation(frame.id, **self.recognize(frame.image)))
+        reader = getattr(self.recognize, 'read_phase', None)
+        values = (reader(frame.image, self.simulation.phase) if reader is not None
+                  else self.recognize(frame.image))
+        return RecognizedFrame(frame, Observation(frame.id, **values))
 
     def observe(self, result: RecognizedFrame, *, now: float) -> bool:
         frame = result.capture
         if (frame.owner is not self.session or frame.window != self.window
                 or frame.id != result.observation.frame_id
-                or frame.id <= max(self.open_all_capture, self.simulation.last_frame_id)
+                or frame.id <= max(self.last_dispatch_capture, self.simulation.last_frame_id)
                 or self.pending_action is not None):
             return False
         self.pending_action = self.simulation.observe(result.observation, now=now)
@@ -83,8 +89,14 @@ class RerollReplay:
         elif state.foreground_window != self.window or self.window is None:
             self.simulation.stop('Game lost focus.')
         else:
-            if action is Action.OPEN_ALL:
-                self.open_all_capture = self.last_capture
-            self.clicks.record(action)
+            # A newer capture supersedes the image on which this click was decided.
+            if self.simulation.last_frame_id != self.last_capture:
+                self.simulation.stop('The game screen changed before click dispatch.')
+                return False
+            self.last_dispatch_capture = self.last_capture
+            if action is Action.CONFIRM_PURCHASE:
+                self.clicks.record(action, dispatch=self.simulation.dispatch_payment)
+            else:
+                self.clicks.record(action)
             return True
         return False

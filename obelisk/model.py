@@ -52,6 +52,7 @@ class Observation:
     raw: dict = field(default_factory=dict)
     viewport: tuple = ()
     shortcut_motif: int | None = None
+    shortcut_dimmed: bool = False
 
 @dataclass
 class Settings:
@@ -92,17 +93,29 @@ class Statistics:
 class FightTracker:
     """Damage must increase; a stale positive DPS display is not proof of input."""
     def __init__(self, now):
+        self.started = now
         self.peak = None
         self.last_progress = now
         self.last_read = now
-        self.recoveries = 0
+        self.retry_at = None
         self.zero_frames = 0
+        self.damage_samples = deque(maxlen=3)
 
     def update(self, obs, now):
         self.zero_frames = self.zero_frames + 1 if obs.seconds == 0 else 0
         if obs.total is not None:
             self.last_read = now
-            if self.peak is None or obs.total > self.peak:
-                self.peak = obs.total
-                self.last_progress = now
+            self.damage_samples.append(obs.total)
+            if len(self.damage_samples) == 3:
+                previous, candidate, latest = self.damage_samples
+                # Confirm the middle reading in a monotonic sequence. A single
+                # oversized reading cannot become the peak or count as progress.
+                if previous <= candidate <= latest and (self.peak is None or candidate > self.peak):
+                    self.peak = candidate
+                    if previous < candidate:
+                        self.last_progress = now
+
+    def interrupt(self):
+        self.zero_frames = 0
+        self.damage_samples.clear()
 

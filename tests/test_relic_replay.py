@@ -7,21 +7,19 @@ from unittest.mock import Mock, patch
 import bootstrap
 from PIL import Image
 
+from core.input_errors import MouseDownNotSent
 from relics.live_trial import TrialClicks, run_auto_reroll
-from relics.payments import PaymentStore
 from relics.replay import DispatchState, FakeClicks, RerollReplay
 from relics.simulation import Action, RerollSimulation, Screen
 from relics.vision import RelicReading
 
 
-POOL = (12, 0, 4)
-EMPTY = (0, 0, 0)
 MISS = RelicReading(True, (6, 3, 6, 4, None))
 FRAMES = {
     1: dict(screen=Screen.LOOT, reading=MISS),
-    2: dict(screen=Screen.MENU, gems=400, price=200, unopened=EMPTY, refundable=POOL),
-    3: dict(screen=Screen.CONFIRM, gems=400, price=200, unopened=EMPTY, refundable=POOL),
-    4: dict(screen=Screen.MENU, gems=200, unopened=POOL, refundable=EMPTY, open_all_available=True),
+    2: dict(screen=Screen.MENU, price=200),
+    3: dict(screen=Screen.CONFIRM, price=200),
+    4: dict(screen=Screen.MENU, chests_returned=True, open_all_available=True),
     5: dict(screen=Screen.PROCESSING),
 }
 
@@ -42,12 +40,28 @@ class RelicReplayTests(unittest.TestCase):
         desktop.point.assert_not_called()
         desktop.click_current.assert_not_called()
 
+    def test_changed_orange_control_does_not_dispatch_payment(self):
+        desktop = Mock()
+        desktop.abort.is_set.return_value = False
+        before = Image.new('RGB', (1200, 800))
+        after = before.copy()
+        after.putpixel((982, 219), (255, 128, 0))
+        desktop.capture.return_value = after
+        clicks = TrialClicks(desktop, lambda: False, supervised=False)
+        clicks.decision_image = before
+        clicks.decision_screen = Screen.CONFIRM
+        clicks.viewport = (0, 0, 1200, 800)
+        with self.assertRaisesRegex(RuntimeError, 'controls changed'):
+            clicks.record(Action.CONFIRM_PURCHASE)
+        self.assertEqual(clicks.actions, [])
+        desktop.click_current.assert_not_called()
+
     def test_denied_handoff_never_captures_or_clicks(self):
         desktop = Mock()
         desktop.foreground.return_value = False
         clicks, updates = FakeClicks(), []
         with patch('core.windows.time.monotonic', side_effect=[0, 3]):
-            run_auto_reroll((0, 1, 0, 0, 0), 200, Event(), updates.append,
+            run_auto_reroll((0, 1, 0, 0, 0), 1, Event(), updates.append,
                             desktop=desktop, clicks=clicks)
         desktop.focus.assert_called_once()
         desktop.capture.assert_not_called()
@@ -60,17 +74,16 @@ class RelicReplayTests(unittest.TestCase):
         clicks, updates = FakeClicks(), []
         screens = [Screen.OVERVIEW, Screen.OVERVIEW, Screen.MENU]
         with patch('relics.live_trial.normalize', return_value=(None, (0, 0, 1, 1))):
-            run_auto_reroll((0, 1, 0, 0, 0), 200, Event(), updates.append,
+            run_auto_reroll((0, 1, 0, 0, 0), 1, Event(), updates.append,
                             desktop=desktop, clicks=clicks, verify_handoff='dismiss',
                             recognize=lambda frame: {'screen': screens[frame.getpixel((0, 0))]})
         self.assertEqual(clicks.actions, [Action.DISMISS_RESULT])
-        self.assertEqual(updates[-2].spent, 0)
+        self.assertEqual(updates[-2].started, 0)
         self.assertIn('fresh Relics menu', updates[-2].message)
 
     def start(self, name):
         self.clicks = FakeClicks()
-        self.sim = RerollSimulation((0, 4, 0, 0, 0), 200, now=0,
-                                    payments=PaymentStore(self.directory / name))
+        self.sim = RerollSimulation((0, 4, 0, 0, 0), 1, now=0)
         self.replay = RerollReplay(self.sim, 'game', lambda im: FRAMES[im.getpixel((0, 0))],
                                    lambda: self.state, self.clicks)
         self.state = DispatchState(self.replay.session, 'game')
@@ -87,9 +100,9 @@ class RelicReplayTests(unittest.TestCase):
         self.assertTrue(self.submit(1))
         self.assertTrue(self.submit(2))
         self.assertTrue(self.submit(3))
-        self.assertTrue(self.replay.observe(self.replay.read(self.capture(4)), now=1))
         old_loot = self.capture(1)  # Captured before the pending Open All is dispatched.
         old_processing = self.capture(5)
+        self.assertTrue(self.replay.observe(self.replay.read(self.capture(4)), now=1))
         self.assertTrue(self.replay.dispatch())
         self.assertEqual(self.clicks.actions[-1], Action.OPEN_ALL)
         self.assertFalse(self.replay.observe(self.replay.read(old_processing), now=1))
@@ -103,6 +116,17 @@ class RelicReplayTests(unittest.TestCase):
         self.assertFalse(self.submit(1))
         self.assertEqual(self.sim.completed_rolls, 1)
         self.assertEqual(self.sim.latest_result, MISS)
+
+    def test_new_capture_blocks_pending_payment_dispatch(self):
+        self.start('new-capture')
+        self.submit(1)
+        self.submit(2)
+        self.assertTrue(self.replay.observe(self.replay.read(self.capture(3)), now=1))
+        self.capture(2)
+        self.assertFalse(self.replay.dispatch())
+        self.assertNotIn(Action.CONFIRM_PURCHASE, self.clicks.actions)
+        self.assertEqual(self.sim.started_rolls, 0)
+        self.assertIn('screen changed', self.sim.stop_reason)
 
     def test_dispatch_rechecks_f8_focus_and_session_after_payment_decision(self):
         for name, reason in (('f8', 'F8'), ('focus', 'focus'), ('session', 'session changed')):
@@ -123,6 +147,29 @@ class RelicReplayTests(unittest.TestCase):
                 self.state = DispatchState(self.replay.session, 'game')
                 self.assertFalse(self.replay.dispatch())
                 self.assertEqual(self.clicks.actions, [])
+                self.assertEqual(self.sim.started_rolls, 0)
+
+    def test_ambiguous_dispatch_consumes_one_slot_and_new_session_starts_fresh(self):
+        for error, started in ((MouseDownNotSent('Windows declined'), 0),
+                               (RuntimeError('Interrupted at dispatch'), 1)):
+            with self.subTest(error=error):
+                self.start('dispatch')
+                self.submit(1)
+                self.submit(2)
+                self.replay.observe(self.replay.read(self.capture(3)), now=1)
+
+                def reject(action, *, dispatch):
+                    dispatch(Mock(side_effect=error))
+
+                with patch.object(self.clicks, 'record', side_effect=reject):
+                    with self.assertRaises(RuntimeError):
+                        self.replay.dispatch()
+                self.assertEqual(self.sim.started_rolls, started)
+                self.assertEqual(self.sim.completed_rolls, 0)
+                self.assertFalse(self.replay.dispatch())
+                self.start('new-session')
+                self.assertTrue(self.submit(1))
+                self.assertEqual(self.sim.started_rolls, 0)
 
     def test_live_trial_payment_limit_survives_new_receiver(self):
         desktop = Mock()
@@ -142,64 +189,55 @@ class RelicReplayTests(unittest.TestCase):
 
     def test_auto_reroll_through_panel_runner(self):
         match = RelicReading(True, (6, 4, 6, 4, None))
-        for budget, initial, final, buys, remaining, reason in (
-            (600, MISS, match, 2, 200, 'All minimums met.'),
-            (0, MISS, match, 2, None, 'All minimums met.'),
-            (0, match, match, 0, None, 'All minimums met.'),
-            (450, MISS, MISS, 2, 50, 'Remaining budget is below 200 gems.'),
-            (600, match, match, 0, 600, 'All minimums met.'),
+        for limit, initial, final, buys, reason in (
+            (3, MISS, match, 2, 'All minimums met.'),
+            (None, MISS, match, 2, 'All minimums met.'),
+            (0, MISS, MISS, 0, 'Session roll limit reached.'),
+            (2, MISS, MISS, 2, 'Session roll limit reached.'),
+            (5, MISS, MISS, 5, 'Session roll limit reached.'),
+            (3, match, match, 0, 'All minimums met.'),
         ):
-            with self.subTest(budget=budget, initial=initial):
+            with self.subTest(limit=limit, initial=initial):
                 frames = [dict(screen=Screen.OVERVIEW, reading=initial)]
                 for i in range(buys):
-                    balance = 1000 - i * 200
                     frames.extend((
-                        dict(screen=Screen.MENU, gems=balance, price=200,
-                             unopened=EMPTY, refundable=(511223, 74, 3)),
-                        dict(screen=Screen.CONFIRM, gems=balance, price=200,
-                             unopened=EMPTY, refundable=(511223, 74, 3)),
-                        dict(screen=Screen.MENU, gems=balance-200, refundable=EMPTY,
-                             chest_text=('0', '0', '0', '511k', '74', '3'),
-                             open_all_available=True),
-                        dict(screen=Screen.MENU, gems=balance-200,
-                             chest_text=('0', '0', '0', '396k', '74', '3')),
-                        dict(screen=Screen.MENU, gems=balance-200,
-                             chest_text=('372282', '0', '0', '', '74', '3')),
+                        FRAMES[2], FRAMES[3], FRAMES[4], FRAMES[5],
                         dict(screen=Screen.LOOT, reading=final if i == buys-1 else MISS),
                     ))
                 desktop = Mock()
                 desktop.capture.side_effect = [Image.new('L', (1, 1), i) for i in range(len(frames))]
                 receiver, updates = FakeClicks(), []
-                run_auto_reroll((0, 4, 0, 0, 0), budget, Event(), updates.append,
+                run_auto_reroll((0, 4, 0, 0, 0), limit, Event(), updates.append,
                                 desktop=desktop, hotkey=Mock(pressed=lambda: False), clicks=receiver,
-                                recognize=lambda image: frames[image.getpixel((0, 0))], pause=0,
-                                payments=PaymentStore(self.directory / f'auto-{budget}-{buys}'))
+                                recognize=lambda image: frames[image.getpixel((0, 0))], pause=0)
                 self.assertEqual(receiver.actions.count(Action.CONFIRM_PURCHASE), buys)
                 self.assertEqual(receiver.actions.count(Action.OPEN_ALL), buys)
                 end = updates[-2]
-                self.assertEqual((end.completed, end.spent, end.remaining, end.message),
-                                 (buys, buys * 200, remaining, reason))
+                self.assertEqual((end.completed, end.started, end.max_rolls, end.message),
+                                 (buys, buys, limit, reason))
 
-    def test_unlimited_runner_stops_on_low_balance_or_f8(self):
-        for low_balance in (True, False):
-            with self.subTest(low_balance=low_balance):
-                desktop = Mock()
-                desktop.capture.return_value = Image.new('L', (1, 1))
-                abort, receiver, updates = Event(), FakeClicks(), []
+    def test_unlimited_runner_stops_on_f8_while_waiting_for_returned_chests(self):
+        desktop = Mock()
+        desktop.capture.side_effect = [Image.new('L', (1, 1), i) for i in (1, 2, 3, 3, 3)]
+        receiver, updates = FakeClicks(), []
+        abort = Event()
+        original_capture = desktop.capture.side_effect
 
-                def recognize(_):
-                    if not low_balance:
-                        abort.set()  # The shared F8 handler sets the same abort event.
-                    return dict(screen=Screen.OVERVIEW, reading=MISS,
-                                gems=199 if low_balance else 1000)
+        def capture():
+            image = next(original_capture)
+            if desktop.capture.call_count == 5:
+                abort.set()
+            return image
 
-                run_auto_reroll((0, 4, 0, 0, 0), 0, abort, updates.append, desktop=desktop,
-                                clicks=receiver, recognize=recognize, pause=0,
-                                payments=PaymentStore(self.directory / f'stop-{low_balance}'))
-                self.assertEqual(receiver.actions, [])
-                self.assertEqual(updates[-2].spent, 0)
-                self.assertIsNone(updates[-2].remaining)
-                self.assertIn('Insufficient gems' if low_balance else 'F8', updates[-2].message)
+        desktop.capture.side_effect = capture
+        run_auto_reroll((0, 4, 0, 0, 0), None, abort, updates.append, desktop=desktop,
+                        clicks=receiver, recognize=lambda image: FRAMES[image.getpixel((0, 0))],
+                        pause=0)
+        self.assertEqual(receiver.actions.count(Action.CONFIRM_PURCHASE), 1)
+        self.assertNotIn(Action.OPEN_ALL, receiver.actions)
+        self.assertEqual(updates[-2].started, 1)
+        self.assertIsNone(updates[-2].max_rolls)
+        self.assertIn('F8', updates[-2].message)
 
     def test_two_roll_trial_slots_are_durable_and_bounded(self):
         desktop = Mock()
@@ -244,24 +282,3 @@ class RelicReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'allowance has been used'):
                 TrialClicks(desktop, lambda: False, supervised=20).record(Action.CONFIRM_PURCHASE)
         self.assertEqual(desktop.click_current.call_count, len(slots))
-
-    def test_rounded_refund_requires_debit_and_consistent_pool(self):
-        self.start('rounding')
-        self.submit(1)
-        self.submit(2)
-        self.submit(3)
-        from relics.simulation import Observation
-
-        def refund(frame_id, gems, relics, *, available=True):
-            return self.sim.observe(Observation(
-                frame_id, Screen.MENU, gems=gems, refundable=EMPTY,
-                open_all_available=available, chest_text=('0', '0', '0', relics, '0', '4'),
-            ), now=1)
-
-        self.assertIsNone(refund(4, 400, '12k'))
-        self.assertIsNone(refund(5, 200, '12k'))
-        self.assertIsNone(refund(6, 200, '0k', available=False))
-        self.assertEqual(self.sim.spent, 0)
-        self.assertIsNotNone(self.sim.payments.pending())
-        self.assertEqual(refund(7, 200, '12'), Action.OPEN_ALL)
-        self.assertEqual(self.sim.spent, 200)

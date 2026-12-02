@@ -32,13 +32,17 @@ def load_shortcut_icons():
     return icons
 
 
-def has_shortcut_button(search, x, y):
+class ViewportError(ValueError):
+    """The current capture does not establish a safe game viewport."""
+
+
+def has_shortcut_button(search, x, y, red_floor=70):
     """Require the red sides of the game button around the matched sprite."""
     if x < 15 or x + 15 >= search.shape[1] or y < 6 or y + 7 > search.shape[0]:
         return False
     for rail in (search[y-6:y+7, x-15:x-12], search[y-6:y+7, x+12:x+15]):
         red, green, blue = rail.astype(np.int16).transpose(2, 0, 1)
-        if np.count_nonzero((red >= 70) & (red - np.maximum(green, blue) >= 35)) < 12:
+        if np.count_nonzero((red >= red_floor) & (red - np.maximum(green, blue) >= 35)) < 12:
             return False
     return True
 
@@ -55,7 +59,7 @@ def normalize(image):
     mask = np.max(np.abs(pixels.astype(np.int16) - [107, 81, 82]), axis=2) <= 15
     rows = np.flatnonzero(mask.sum(axis=1) > pixels.shape[1] * .55)
     if len(rows) < 10:
-        raise ValueError('The game viewport could not be recognized')
+        raise ViewportError('The game viewport could not be recognized')
     columns = np.flatnonzero(mask[int(np.argmax(mask.sum(axis=1)))])
     runs = np.split(columns, np.flatnonzero(np.diff(columns) > 1) + 1)
     columns = max(runs, key=len)
@@ -63,7 +67,7 @@ def normalize(image):
     bottom = int(rows[-1]) + 1
     top = bottom - round((right-left) / 1.5)
     if top < 0 or not 1.46 < (right-left)/(bottom-top) < 1.54:
-        raise ValueError('The game viewport does not match the expected 3:2 layout')
+        raise ViewportError('The game viewport does not match the expected 3:2 layout')
     rect = (left, top, right, bottom)
     return np.array(image.crop(rect).resize((1200, 800), Image.Resampling.LANCZOS).convert('RGB')), rect
 
@@ -86,6 +90,8 @@ class Vision:
     def match_shortcut(self, frame):
         x1, y1, x2, y2 = SHORTCUT_REGION
         search = frame[y1:y2, x1:x2]
+        cooldown = self.match(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY),
+                              'shortcut-cooldown', SHORTCUT_REGION, minimum=.95)
         matches = []
         for motif, pixels, mask in self.shortcut_icons:
             scores = cv2.matchTemplate(search, pixels, cv2.TM_CCOEFF_NORMED, mask=mask)
@@ -93,16 +99,22 @@ class Vision:
             _, score, _, (left, top) = cv2.minMaxLoc(scores)
             h, w = mask.shape
             x, y = left + w // 2, top + h // 2
-            if score >= SHORTCUT_SCORE and has_shortcut_button(search, x, y):
-                matches.append((score, motif, x, y))
+            if score < SHORTCUT_SCORE:
+                continue
+            bright = has_shortcut_button(search, x, y)
+            dimmed = (not bright and cooldown is not None
+                      and abs(cooldown[0]-x1-x) <= 2 and abs(cooldown[1]-y1-y) <= 2
+                      and has_shortcut_button(search, x, y, red_floor=60))
+            if bright or dimmed:
+                matches.append((score, motif, x, y, dimmed))
         if not matches:
             return None
-        _, motif, x, y = max(matches)
-        if any(abs(mx-x) > 3 or abs(my-y) > 3 for _, _, mx, my in matches):
-            return None, None
-        return (x1+x, y1+y), motif
+        _, motif, x, y, dimmed = max(matches)
+        if any(abs(mx-x) > 3 or abs(my-y) > 3 for _, _, mx, my, _ in matches):
+            return None, None, False
+        return (x1+x, y1+y), motif, dimmed
 
-    def match(self, gray, name, region):
+    def match(self, gray, name, region, minimum=.78):
         x1, y1, x2, y2 = region
         template = self.templates[name]
         search = gray[y1:y2, x1:x2]
@@ -110,7 +122,7 @@ class Vision:
             return None
         result = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
         _, score, _, pos = cv2.minMaxLoc(result)
-        if score < .78:
+        if score < minimum:
             return None
         return (x1 + pos[0] + template.shape[1]//2,
                 y1 + pos[1] + template.shape[0]//2)
@@ -148,7 +160,7 @@ class Vision:
         if 'exit' not in obs.targets:
             icon = self.match_shortcut(frame)
             if icon is not None:
-                point, obs.shortcut_motif = icon
+                point, obs.shortcut_motif, obs.shortcut_dimmed = icon
                 if point is not None:
                     obs.targets['shortcut'] = point
             else:
@@ -159,6 +171,8 @@ class Vision:
                             frame[y1:y2, x1:x2], point[0]-x1, point[1]-y1):
                         obs.targets['shortcut'] = point
                         break
+        if {'menu', 'return', 'attack'} <= obs.targets.keys():
+            return obs, Image.fromarray(frame)
         if 'menu' in obs.targets and 'return' in obs.targets:
             obs.scene = 'return'
         elif 'menu' in obs.targets and 'attack' in obs.targets:
@@ -196,7 +210,7 @@ class Vision:
             obs.total = number(obs.raw['total'])
             obs.dps = number(obs.raw['dps'])
             obs.hp = number(obs.raw['hp'])
-        elif 'shortcut' in obs.targets:
+        elif 'shortcut' in obs.targets and not {'menu', 'attack', 'return', 'fight'} & obs.targets.keys():
             obs.scene = 'navigation'
         return obs, Image.fromarray(frame)
 

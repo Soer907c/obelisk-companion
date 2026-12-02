@@ -10,7 +10,7 @@ from core.windows import Desktop, W, move_cursor, user32, wait_for_game_focus
 from core.storage import RUNTIME
 from obelisk.vision import normalize
 from relics.replay import DispatchState, RerollReplay
-from relics.replay_vision import ReplayVision
+from relics.replay_vision import ReplayVision, same_click_evidence
 from relics.simulation import Action, Phase, RerollSimulation, Screen
 
 
@@ -40,16 +40,24 @@ class TrialClicks:
         self.desktop = desktop
         self.stopped = stopped
         self.viewport = None
+        self.decision_image = None
+        self.decision_screen = None
         self.actions = []
         self.supervised = supervised
         self.block_input = block_input
         self.blocked_payment_attempts = 0
 
-    def record(self, action):
+    def record(self, action, *, dispatch=None):
         if self.block_input:
             if action is Action.CONFIRM_PURCHASE:
                 self.blocked_payment_attempts += 1
             raise RuntimeError(f'Verification blocked {action.name} before input dispatch.')
+        if self.stopped() or self.desktop.abort.is_set() or not self.desktop.foreground():
+            raise RuntimeError('The trial stopped before click dispatch.')
+        if self.decision_image is not None and not same_click_evidence(
+            self.decision_image, self.desktop.capture(), self.viewport, action, self.decision_screen
+        ):
+            raise RuntimeError('The game controls changed before the click.')
         if self.supervised and action is Action.CONFIRM_PURCHASE:
             if self.supervised == 20:
                 for slot in VERIFICATION_LIMITS:
@@ -73,18 +81,25 @@ class TrialClicks:
             raise RuntimeError('The trial stopped before click dispatch.')
         x, y = self.desktop.point(POSITIONS[action], self.viewport)
         cursor_error = move_cursor(x, y) or 0
-        sleep(.12)
-        if self.stopped() or not self.desktop.foreground():
-            raise RuntimeError('The trial stopped before mouse down.')
         point = W.POINT()
-        if not user32.GetCursorPos(ctypes.byref(point)) or (point.x, point.y) != (x, y):
-            raise RuntimeError(f'Cursor target {(x, y)}, observed {(point.x, point.y)}. '
-                               f'SetCursorPos error {cursor_error}.')
+        deadline = monotonic() + .12
+        while True:
+            if self.stopped() or not self.desktop.foreground():
+                raise RuntimeError('The trial stopped before mouse down.')
+            if user32.GetCursorPos(ctypes.byref(point)) and (point.x, point.y) == (x, y):
+                break
+            if monotonic() >= deadline:
+                raise RuntimeError(f'Cursor target {(x, y)}, observed {(point.x, point.y)}. '
+                                   f'SetCursorPos error {cursor_error}.')
+            sleep(.01)
         self.desktop.point(POSITIONS[action], self.viewport)
         if self.stopped():
             raise RuntimeError('The session stopped before mouse down.')
+        if dispatch is None:
+            self.desktop.click_current()
+        else:
+            self.desktop.click_current(dispatch=dispatch)
         self.actions.append(action)
-        self.desktop.click_current()
 
     @staticmethod
     def claim_attempt(path):
@@ -106,15 +121,14 @@ class TrialClicks:
 class Progress:
     message: str
     completed: int
-    spent: int
-    remaining: int | None
+    started: int
+    max_rolls: int | None
     reading: object
-    balance: int | None
     blocked_payment_attempts: int | None = None
 
 
-def run_auto_reroll(minimums, budget, abort, report, *, supervised=False, desktop=None,
-                    hotkey=None, clicks=None, recognize=None, payments=None, pause=.25,
+def run_auto_reroll(minimums, max_rolls, abort, report, *, supervised=False, desktop=None,
+                    hotkey=None, clicks=None, recognize=None, pause=.05,
                     game_prepared=False, verify_handoff='', block_input=False):
     desktop = desktop if desktop is not None else Desktop()
     desktop.abort = abort
@@ -123,13 +137,16 @@ def run_auto_reroll(minimums, budget, abort, report, *, supervised=False, deskto
         clicks = TrialClicks(desktop, stopped, supervised, block_input=block_input)
     sim = None
     capture = None
-    reading = balance = None
+    reading = last_progress = None
 
     def update(message):
-        spent = sim.spent if sim else 0
-        report(Progress(message, sim.completed_rolls if sim else 0, spent,
-                        budget - spent if budget else None, reading, balance,
-                        clicks.blocked_payment_attempts if block_input else None))
+        nonlocal last_progress
+        progress = Progress(message, sim.completed_rolls if sim else 0, sim.started_rolls if sim else 0,
+                            max_rolls, reading,
+                            clicks.blocked_payment_attempts if block_input else None)
+        if progress != last_progress:
+            report(progress)
+            last_progress = progress
 
     try:
         if stopped():
@@ -144,7 +161,7 @@ def run_auto_reroll(minimums, budget, abort, report, *, supervised=False, deskto
         if verify_handoff:
             image = desktop.capture()
             observation = recognize(image)
-            balance, reading = observation.get('gems'), observation.get('reading')
+            reading = observation.get('reading')
             screen = observation['screen']
             update(f'Verified foreground {desktop.hwnd}, screen {screen.name}.')
             if verify_handoff == 'dismiss':
@@ -164,20 +181,16 @@ def run_auto_reroll(minimums, budget, abort, report, *, supervised=False, deskto
                 abort.wait(.05)
             update('Stopped after foreground verification.')
             return
-        if supervised == 20 and not 200 <= budget <= verification_budget_left():
+        if supervised == 20 and not (max_rolls is not None and 1 <= max_rolls <= verification_budget_left() // 200):
             raise RuntimeError('Session budget exceeds the remaining verification allowance.')
         trial_limits = TWO_ROLL_LIMITS if supervised == 2 else (TRIAL_LIMIT, LEGACY_TRIAL_LIMIT)
-        if supervised in (1, 2) and budget != 200 * int(supervised):
+        if supervised in (1, 2) and max_rolls != int(supervised):
             raise RuntimeError(f'The supervised trial requires a {200 * int(supervised)}-gem budget.')
         if supervised in (2, 20) and minimums != (0, 10, 0, 0, 0):
             raise RuntimeError('The trial requires Supernova 10 and all other minimums zero.')
-        sim = RerollSimulation(minimums, budget, now=monotonic(), transition_timeout=14,
-                               payments=payments)
-        if (supervised in (1, 2) and any(path.exists() for path in trial_limits)) or sim.phase in (Phase.STOPPED, Phase.RECOVERY):
-            raise RuntimeError(sim.stop_reason or (
-                sim.pending_payment.blocked_message() if sim.pending_payment else
-                'The live trial payment authorization was already used.'
-            ))
+        sim = RerollSimulation(minimums, max_rolls, now=monotonic(), transition_timeout=14)
+        if supervised in (1, 2) and any(path.exists() for path in trial_limits):
+            raise RuntimeError('The live trial payment authorization was already used.')
         replay = RerollReplay(
             sim, desktop.hwnd, recognize,
             lambda: DispatchState(replay.session if not abort.is_set() else None,
@@ -191,27 +204,38 @@ def run_auto_reroll(minimums, budget, abort, report, *, supervised=False, deskto
             capture = replay.capture(desktop.capture)
             result = replay.read(capture)
             prior_completed = sim.completed_rolls
+            landing = sim.phase is Phase.MENU
             replay.observe(result, now=monotonic())
+            if landing and sim.stop_reason and isinstance(clicks, TrialClicks) and not block_input:
+                save_trial_frame(capture.image, 'latest-relic-navigation-error.png')
+                try:
+                    (RUNTIME / 'latest-relic-navigation-error.txt').write_text(
+                        f'{sim.stop_reason}\n{result.observation!r}\n', encoding='utf-8')
+                except OSError:
+                    pass
             if supervised and sim.completed_rolls > prior_completed:
                 save_trial_frame(capture.image, f'relic-trial-loot-{sim.completed_rolls}.png')
-            if result.observation.gems is not None:
-                balance = result.observation.gems
             if sim.latest_result is not None:
                 reading = sim.latest_result
             if first_capture:
                 update(f'Initial game screen: {result.observation.screen.name}.')
                 first_capture = False
+            sent = False
             if replay.pending_action is not None:
                 action = replay.pending_action
                 if isinstance(clicks, TrialClicks):
-                    _, clicks.viewport = normalize(capture.image)
+                    clicks.viewport = (recognize.viewport if isinstance(recognize, ReplayVision)
+                                       else normalize(capture.image)[1])
+                    clicks.decision_image = capture.image
+                    clicks.decision_screen = result.observation.screen
                 sent = replay.dispatch()
                 if supervised and sent:
                     update(f'Dispatched {action.name}.')
                     if action in (Action.CONFIRM_PURCHASE, Action.OPEN_ALL):
                         save_trial_frame(capture.image, f'relic-trial-{action.name.lower()}-{sim.completed_rolls + 1}.png')
             update(sim.stop_reason or sim.phase.name.replace('_', ' ').capitalize())
-            abort.wait(pause)
+            if not sent and sim.phase is not Phase.STOPPED:
+                abort.wait(pause)
     except Exception as error:
         if sim:
             sim.stop(str(error))

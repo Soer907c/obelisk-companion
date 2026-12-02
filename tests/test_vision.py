@@ -1,10 +1,12 @@
 import unittest
+from base64 import b64decode
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 import bootstrap
 from PIL import Image
-from obelisk.vision import Vision, load_shortcut_icons, menu_cooldown_seconds, normalize
+from obelisk.vision import SHORTCUT_REGION, ViewportError, Vision, load_shortcut_icons, menu_cooldown_seconds, normalize
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -36,6 +38,27 @@ class ScreenRecognition(unittest.TestCase):
         obs, _ = self.vision.observe(image)
         self.assertEqual(obs.scene, 'navigation')
         self.assertEqual(obs.targets['shortcut'], (521, 244))
+
+    def test_dim_shortcut_from_original_failure_requires_both_edges(self):
+        image = Image.new('RGB', (1200, 800), (107, 81, 82))
+        crop = b64decode((FIXTURES / 'dim-shortcut-20261202.b64').read_bytes())
+        image.paste(Image.open(BytesIO(crop)), SHORTCUT_REGION[:2])
+        obs, _ = self.vision.observe(image)
+        self.assertEqual((obs.scene, obs.shortcut_motif, obs.shortcut_dimmed),
+                         ('navigation', 11, True))
+        self.assertEqual(obs.targets['shortcut'], (521, 245))
+        self.assertIsNone(obs.seconds)
+
+        real_match = self.vision.match
+        with patch.object(self.vision, 'match') as match:
+            match.side_effect = lambda gray, name, region, **kw: (
+                (871, 546) if name == 'attack' else real_match(gray, name, region, **kw))
+            conflicting, _ = self.vision.observe(image)
+        self.assertEqual(conflicting.scene, 'unknown')
+
+        image.paste((50, 50, 50), (506, 239, 509, 252))
+        partial, _ = self.vision.observe(image)
+        self.assertEqual(partial.scene, 'unknown')
 
     def test_gallery_motifs_on_the_game_button_at_two_window_sizes(self):
         with Image.open(FIXTURES / 'hub.png') as original:
@@ -85,7 +108,13 @@ class ScreenRecognition(unittest.TestCase):
                     with self.subTest(name=name, scale=scale):
                         resized = original.resize((round(original.width*scale), round(original.height*scale)),
                                                   Image.Resampling.LANCZOS)
-                        obs, _ = self.vision.observe(resized)
+                        try:
+                            obs, _ = self.vision.observe(resized)
+                        except ViewportError:
+                            # A rejected negative fixture cannot look like either menu.
+                            if scene is not None:
+                                raise
+                            continue
                         if scene is None:
                             self.assertNotIn(obs.scene, ('menu', 'return'))
                         else:

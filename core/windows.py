@@ -4,6 +4,7 @@ from ctypes import wintypes as W
 import threading
 import time
 from PIL import ImageGrab
+from core.input_errors import MouseDownNotSent
 
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 user32.GetForegroundWindow.restype = W.HWND
@@ -147,6 +148,7 @@ class Desktop:
         self.lock = threading.RLock()
         self.rect = None
         self.abort = threading.Event()
+        self.allow_press = None
 
     def find(self):
         matches = []
@@ -194,6 +196,8 @@ class Desktop:
     def _event(self, flags):
         event = Input(type=0, u=InputUnion(mi=MouseInput(0, 0, 0, flags, 0, 0)))
         if user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(Input)) != 1:
+            if flags == 0x0002:
+                raise MouseDownNotSent('Windows rejected mouse input')
             raise RuntimeError('Windows rejected mouse input')
 
     def point(self, position, viewport):
@@ -221,6 +225,8 @@ class Desktop:
                 raise RuntimeError('Mouse input stopped because Windows did not reach the recognized target.')
             if self.point(position, viewport) != (x, y) or self.abort.is_set():
                 return
+            if self.allow_press is not None and not self.allow_press():
+                return
             self._event(0x0002)
             self.held = True
 
@@ -238,16 +244,28 @@ class Desktop:
         finally:
             self.release()
 
-    def click_current(self):
-        with self.lock:
+    def click_current(self, *, dispatch=None):
+        pressed = False
+
+        def mouse_down():
+            nonlocal pressed
             if self.abort.is_set() or not self.foreground() or self.bounds() != self.rect:
-                raise RuntimeError('The game window changed or the session was stopped.')
+                raise MouseDownNotSent('The game window changed or the session was stopped.')
             self._event(0x0002)
-            self.held = True
+            self.held = pressed = True
+
         try:
+            with self.lock:
+                if dispatch is None:
+                    mouse_down()
+                else:
+                    if self.abort.is_set() or not self.foreground() or self.bounds() != self.rect:
+                        raise MouseDownNotSent('The game window changed or the session was stopped.')
+                    dispatch(mouse_down)
             time.sleep(.07)
         finally:
-            self.release()
+            if pressed:
+                self.release()
 
     @staticmethod
     def stop_pressed():

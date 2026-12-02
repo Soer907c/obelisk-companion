@@ -62,14 +62,14 @@ class RelicVisionTests(unittest.TestCase):
         def results(values):
             return [(value, .8) for value in values], None
 
-        first = results(rows)
+        first = results(rows[:3])
         first[0][2] = (rows[2], .651)
         with patch('relics.vision.normalize', return_value=(np.asarray(image), None)):
-            ocr.text_recognizer.side_effect = [first, results(['[11x]', '[11x]'])]
+            ocr.text_recognizer.side_effect = [first, results(rows[3:]), results(['[11x]', '[11x]'])]
             self.assertEqual(read_summary_viewport(image, ocr).counts, (11, 10, 4, 5, None))
-            ocr.text_recognizer.side_effect = [first, results(['[11x]', '[1x]'])]
+            ocr.text_recognizer.side_effect = [first, results(rows[3:]), results(['[11x]', '[1x]'])]
             self.assertEqual(read_summary_viewport(image, ocr).counts, (None, 10, 4, 5, None))
-            ocr.text_recognizer.side_effect = [results(['Tap anywhere to close', *rows[1:]])]
+            ocr.text_recognizer.side_effect = [results(['Tap anywhere to close', *rows[1:3]])]
             self.assertFalse(read_summary_viewport(image, ocr).recognized)
 
     def test_completed_loot_popup_counts_preserve_missing_type(self):

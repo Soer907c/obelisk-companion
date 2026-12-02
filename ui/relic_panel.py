@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from queue import Empty, SimpleQueue
-from sqlite3 import Error as DatabaseError
 from threading import Event, Thread
 from tkinter import StringVar
 
@@ -17,7 +16,6 @@ from relics.calculator import (
 )
 from relics.capture import capture_current_result
 from relics.live_trial import run_auto_reroll
-from relics.payments import PAYMENT_STORE_ERROR, PaymentStore
 from relics.vision import DIVINE_NAMES as TARGET_NAMES, UNKNOWN_COUNTS, read_image
 from .theme import ACCENT, BG, EDGE, MUTED, PANEL, label, session_buttons
 
@@ -180,8 +178,6 @@ class RelicPanel(ctk.CTkFrame):
         self.field(inventory, 'Effective divine cap', str(MAX_TARGET), minimum=1, maximum=MAX_TARGET)
         label(inventory, 'Use your account cap. Leave blank if unknown.', 12, MUTED,
               wraplength=310, justify='left').pack(anchor='w', pady=(7, 0))
-        self.payment_status = label(inventory, '', 12, ACCENT, wraplength=310, justify='left')
-        self.refresh_payment_status()
 
         estimates = self.card(3, 0, 'Reroll estimates', columnspan=2)
         self.status = label(estimates, '', color=ACCENT, wraplength=680, justify='left')
@@ -236,9 +232,7 @@ class RelicPanel(ctk.CTkFrame):
         if not valid:
             self.trial_status.configure(text='Enter a valid gem budget. Use 0 for no limit.')
             return
-        if not verify_handoff and 0 < budget < REROLL_COST:
-            self.trial_status.configure(text='Use 0 for no limit or at least 200 gems.')
-            return
+        max_rolls = None if budget == 0 else budget // REROLL_COST
         desktop = Desktop()
         try:
             self.app.handoff_game(desktop)
@@ -252,7 +246,7 @@ class RelicPanel(ctk.CTkFrame):
         self.stop_button.configure(state='normal')
         supervised = self.app.supervised_relic_trial
         Thread(target=run_auto_reroll,
-               args=(tuple(minimums), budget, self.trial_abort, self.trial_messages.put),
+               args=(tuple(minimums), max_rolls, self.trial_abort, self.trial_messages.put),
                kwargs={'supervised': supervised, 'desktop': desktop, 'game_prepared': True,
                        'verify_handoff': verify_handoff, 'block_input': self.app.verify_relic_start},
                daemon=True).start()
@@ -269,19 +263,17 @@ class RelicPanel(ctk.CTkFrame):
                 self.trial_button.configure(state='normal')
                 self.read_button.configure(state='normal')
                 self.stop_button.configure(state='disabled')
-                self.refresh_payment_status()
                 self.app.deiconify()
                 return
             if self.app.verify_handoff or self.app.supervised_relic_trial or self.app.verify_relic_start:
                 self.app.record_handoff('Relics verification', message=message.message,
-                                        spent=message.spent, balance=message.balance,
-                                        completed=message.completed, remaining=message.remaining,
+                                        started=message.started,
+                                        completed=message.completed, max_rolls=message.max_rolls,
                                         counts=message.reading.counts if message.reading else None,
                                         blocked_payment_attempts=message.blocked_payment_attempts)
-            balance = f'{message.balance:,}' if message.balance is not None else 'Unknown'
-            remaining = f'{message.remaining:,}' if message.remaining is not None else 'No limit'
-            status = (f'{message.message}  Rerolls {message.completed}  ·  Spent {message.spent:,} gems'
-                      f'  ·  Budget left {remaining}  ·  Balance {balance}')
+            limit = 'No limit' if message.max_rolls is None else f'{message.max_rolls:,}'
+            status = (f'{message.message}  ·  Started {message.started}  ·  '
+                      f'Completed {message.completed}  ·  Roll limit {limit}')
             if message.blocked_payment_attempts is not None:
                 status += f'  ·  Payment attempts {message.blocked_payment_attempts}'
             self.trial_status.configure(text=status)
@@ -293,22 +285,9 @@ class RelicPanel(ctk.CTkFrame):
             print(status, flush=True)
         self.after(POLL_MS, self.poll_trial)
 
-    def refresh_payment_status(self):
-        try:
-            pending = PaymentStore().pending()
-            message = pending.blocked_message() if pending else ''
-        except (OSError, DatabaseError):
-            message = PAYMENT_STORE_ERROR
-        self.payment_status.configure(text=message)
-        if message:
-            self.payment_status.pack(anchor='w', pady=(6, 0))
-        else:
-            self.payment_status.pack_forget()
-
     def start_read(self):
         if self.read_poll_id is not None:
             return
-        self.refresh_payment_status()
         self.current_reading = None
         self.read_time = ''
         self.read_error = None
