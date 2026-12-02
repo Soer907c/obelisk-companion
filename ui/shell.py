@@ -140,7 +140,7 @@ class Companion(ctk.CTk):
         label(box, 'F8', 23, ACCENT, True).pack(pady=(10, 0))
         self.hotkey_label = label(box, 'Start / stop', 11, MUTED)
         self.hotkey_label.pack(padx=10, pady=(0, 12))
-        label(rail, 'v0.2.0 · Windows', 10, MUTED).grid(row=8, column=0, pady=(0, 16))
+        label(rail, 'v0.2.1 · Windows', 10, MUTED).grid(row=8, column=0, pady=(0, 16))
 
     def show_feature(self, feature, *, remember=True):
         if self.active == feature.id:
